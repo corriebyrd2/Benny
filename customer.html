@@ -301,6 +301,11 @@
       margin-top: 12px;
     }
     .availability-alert.visible { display: block; }
+    .availability-alert.available {
+      background: #E5F3E9;
+      color: #234D36;
+      border-left: 3px solid #356B4F;
+    }
     .availability-alert.warn {
       background: #FEF3CD;
       color: #856404;
@@ -1373,7 +1378,7 @@
                   <input type="date" id="bookDateEnd">
                 </div>
               </div>
-              <div class="availability-alert" id="availabilityAlert"></div>
+              <div class="availability-alert" id="availabilityAlert" role="status"></div>
             </div>
 
             <div class="form-section">
@@ -1810,112 +1815,73 @@
       return end && end !== start ? fmt(start) + ' - ' + fmt(end) : fmt(start);
     }
 
+    let availabilityRevision = 0;
+    let availabilityTimer;
+    let bookingUnavailable = false;
+    let bookingSubmitting = false;
+
     function initDatePickers() {
-      const today = new Date().toISOString().split('T')[0];
-      const startInput = document.getElementById('bookDateStart');
-      const endInput = document.getElementById('bookDateEnd');
-      startInput.min = today;
-      endInput.min = today;
-
-      const onDateChange = () => {
-        if (startInput.value) {
-          endInput.min = startInput.value;
-          if (endInput.value && endInput.value < startInput.value) {
-            endInput.value = startInput.value;
-          }
-          checkStayAvailability();
-        } else {
-          clearAvailabilityAlert();
-        }
-      };
-
-      startInput.addEventListener('change', onDateChange);
-      endInput.addEventListener('change', onDateChange);
-    }
-
-    // Inclusive list of YYYY-MM-DD dates from start through end (or single day).
-    // Caps at 14 days to keep the availability checks lightweight.
-    function datesInStay(start, end) {
-      if (!start) return [];
-      const out = [];
-      const startMs = Date.parse(start + 'T00:00:00Z');
-      const endMs = Date.parse((end || start) + 'T00:00:00Z');
-      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return [];
-      const MAX_DAYS = 14;
-      for (let t = startMs, i = 0; t <= endMs && i < MAX_DAYS; t += 86400000, i++) {
-        out.push(new Date(t).toISOString().slice(0, 10));
+      const today = new Date().toISOString().slice(0, 10);
+      const start = document.getElementById('bookDateStart');
+      const end = document.getElementById('bookDateEnd');
+      start.min = end.min = today;
+      for (const field of [start, end]) {
+        const onDateChange = () => {
+          end.min = start.value || today;
+          if (start.value && end.value && end.value < start.value) end.value = start.value;
+          scheduleStayAvailability();
+        };
+        field.addEventListener('input', onDateChange);
+        field.addEventListener('change', onDateChange);
       }
-      return out;
     }
 
-    function formatShortDate(iso) {
-      return new Date(iso + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    function updateAvailabilityButton() {
+      const button = document.getElementById('bookBtn');
+      button.disabled = bookingSubmitting || bookingUnavailable;
+      if (!bookingSubmitting) button.textContent = bookingUnavailable ? 'Dates unavailable' : 'Submit Booking Request';
     }
 
-    async function checkStayAvailability() {
-      const alertEl = document.getElementById('availabilityAlert');
-      const bookBtn = document.getElementById('bookBtn');
+    function scheduleStayAvailability() {
+      const revision = ++availabilityRevision;
+      clearTimeout(availabilityTimer);
+      const status = document.getElementById('availabilityAlert');
       const start = document.getElementById('bookDateStart').value;
       const end = document.getElementById('bookDateEnd').value;
-      const dates = datesInStay(start, end);
+      const dogs = collectSelectedDogNames().length;
+      bookingUnavailable = false;
+      updateAvailabilityButton();
+      status.className = 'availability-alert';
+      status.textContent = '';
+      if (!start || dogs > 10) return;
 
-      if (!dates.length) {
-        clearAvailabilityAlert();
-        return;
-      }
-
-      try {
-        const results = await Promise.all(dates.map(async (date) => {
-          const res = await fetch('/api/bookings/availability?date=' + encodeURIComponent(date));
-          if (!res.ok) throw new Error('availability failed');
-          return { date, ...(await res.json()) };
-        }));
-
-        const capacity = results[0].capacity || 10;
-        const fullDays = results.filter(r => !r.available);
-        const lowDays = results.filter(r => r.available && (r.capacity - r.count) <= 3);
-
-        alertEl.className = 'availability-alert';
-        if (bookBtn) {
-          bookBtn.disabled = false;
-          bookBtn.textContent = 'Submit Booking Request';
-        }
-
-        if (fullDays.length) {
-          const dayList = fullDays.map(r => formatShortDate(r.date)).join(', ');
-          alertEl.textContent = `We can board up to ${capacity} dogs per night. ${dayList} ${fullDays.length === 1 ? 'is' : 'are'} fully booked. Please choose different dates.`;
-          alertEl.classList.add('visible', 'full');
-          if (bookBtn) {
-            bookBtn.disabled = true;
-            bookBtn.textContent = 'Dates unavailable';
+      status.className = 'availability-alert visible';
+      status.textContent = 'Checking availability…';
+      const params = new URLSearchParams({ start_date: start, end_date: end, dog_count: dogs || 1 });
+      availabilityTimer = setTimeout(async () => {
+        try {
+          const response = await fetch('/api/bookings/availability/range?' + params);
+          const data = await safeJson(response);
+          if (revision !== availabilityRevision) return;
+          if (!response.ok) throw new Error(data.error || 'Could not check availability.');
+          bookingUnavailable = !data.available;
+          status.className = `availability-alert visible ${data.available ? 'available' : 'full'}`;
+          if (data.available) {
+            status.textContent = dogs
+              ? `Space is available for ${dogs} dog${dogs === 1 ? '' : 's'} for these dates. Your stay is confirmed after we approve your request.`
+              : 'At least one dog place is available for these dates. Select your dogs to check space for all of them.';
+          } else {
+            const date = new Date(data.conflict.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+            status.textContent = `There isn’t enough room on ${date}. Please choose different dates.`;
           }
-        } else if (lowDays.length) {
-          // Show the tightest day
-          const tightest = lowDays.reduce((a, b) => (a.capacity - a.count) < (b.capacity - b.count) ? a : b);
-          const remaining = tightest.capacity - tightest.count;
-          alertEl.textContent = `We can board up to ${capacity} dogs per night. Only ${remaining} spot${remaining === 1 ? '' : 's'} left on ${formatShortDate(tightest.date)} — book soon!`;
-          alertEl.classList.add('visible', 'warn');
-        } else {
-          alertEl.classList.remove('visible');
+        } catch (error) {
+          if (revision !== availabilityRevision) return;
+          status.className = 'availability-alert visible warn';
+          status.textContent = error.message || 'Could not check availability. Please try again.';
+        } finally {
+          if (revision === availabilityRevision) updateAvailabilityButton();
         }
-      } catch {
-        alertEl.className = 'availability-alert visible warn';
-        alertEl.textContent = 'Couldn’t check availability right now. Your request will still be reviewed.';
-        if (bookBtn) {
-          bookBtn.disabled = false;
-          bookBtn.textContent = 'Submit Booking Request';
-        }
-      }
-    }
-
-    function clearAvailabilityAlert() {
-      const alertEl = document.getElementById('availabilityAlert');
-      alertEl.className = 'availability-alert';
-      const bookBtn = document.getElementById('bookBtn');
-      if (bookBtn) {
-        bookBtn.disabled = false;
-        bookBtn.textContent = 'Submit Booking Request';
-      }
+      }, 150);
     }
 
     // --- Auth Check ---
@@ -2247,7 +2213,9 @@
         return;
       }
 
-      bookBtn.disabled = true;
+      if (bookingSubmitting || bookingUnavailable) return;
+      bookingSubmitting = true;
+      updateAvailabilityButton();
       bookBtn.innerHTML = '<span class="loading-spinner"></span>';
 
       try {
@@ -2257,15 +2225,11 @@
         if (dogNames.length === 0) {
           bookingError.textContent = 'Please select at least one dog or enter a name';
           bookingError.classList.add('visible');
-          bookBtn.disabled = false;
-          bookBtn.textContent = 'Submit Booking Request';
           return;
         }
         if (dogNames.length > 10) {
           bookingError.textContent = 'At most 10 dogs per booking — please trim the list';
           bookingError.classList.add('visible');
-          bookBtn.disabled = false;
-          bookBtn.textContent = 'Submit Booking Request';
           return;
         }
         const bookingBody = {
@@ -2299,8 +2263,8 @@
         bookingError.textContent = err.message;
         bookingError.classList.add('visible');
       } finally {
-        bookBtn.disabled = false;
-        bookBtn.textContent = 'Submit Booking Request';
+        bookingSubmitting = false;
+        updateAvailabilityButton();
       }
     });
 
@@ -2728,6 +2692,7 @@
       const names = collectSelectedDogNames();
       const summary = document.getElementById('bookDogCountSummary');
       if (!summary) return;
+      scheduleStayAvailability();
       summary.replaceChildren();
       if (names.length === 0) {
         summary.style.background = '#FFE5E5';

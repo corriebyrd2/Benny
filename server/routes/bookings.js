@@ -20,13 +20,23 @@ const VALID_STATUS = new Set(['pending', 'confirmed', 'completed', 'cancelled'])
 const VALID_PAYMENT_STATUS = new Set(['unpaid', 'requested', 'paid']);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_STAY_NIGHTS = 366;
+const DAY_MS = 86400000;
 
-// Validate an optional YYYY-MM-DD date range. Returns an error message or null.
-// ISO dates compare correctly as strings, so end < start is a lexical check.
+function dateTimestamp(date) {
+  if (typeof date !== 'string' || !DATE_RE.test(date) || date.startsWith('0000-')) return NaN;
+  const time = Date.parse(`${date}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date ? time : NaN;
+}
+
 function validateDateRange(startDate, endDate) {
-  if (startDate && !DATE_RE.test(startDate)) return 'start_date must be in YYYY-MM-DD format';
-  if (endDate && !DATE_RE.test(endDate)) return 'end_date must be in YYYY-MM-DD format';
-  if (startDate && endDate && endDate < startDate) return 'end_date cannot be before start_date';
+  const start = dateTimestamp(startDate);
+  const end = dateTimestamp(endDate);
+  if (startDate && !Number.isFinite(start)) return 'Enter a valid start date.';
+  if (endDate && !Number.isFinite(end)) return 'Enter a valid end date.';
+  if (endDate && !startDate) return 'Enter a start date.';
+  if (end < start) return 'End date cannot be before start date.';
+  if (end - start > MAX_STAY_NIGHTS * DAY_MS) return `Stays cannot exceed ${MAX_STAY_NIGHTS} nights.`;
   return null;
 }
 
@@ -143,29 +153,27 @@ const DAILY_CAPACITY = Math.max(1, Number(process.env.DAILY_CAPACITY || 10));
 // bookings: one booking for four dogs consumes four places. The old
 // availability endpoint counted bookings, so it under-reported occupancy for
 // every multi-dog stay.
-async function bookedDogsOn(client, date) {
+async function bookedDogsByDate(client, dates) {
   const { rows } = await client.query(
-    `SELECT COALESCE(SUM(GREATEST(dog_count, 1)), 0)::int AS dogs
-     FROM bookings
-     WHERE status != 'cancelled'
-       AND start_date IS NOT NULL
-       AND start_date <= $1
-       AND COALESCE(end_date, start_date) >= $1`,
-    [date]
+    `SELECT stay.day::text AS date,
+       COALESCE(SUM(GREATEST(bookings.dog_count, 1)) FILTER (WHERE bookings.id IS NOT NULL), 0)::int AS count
+     FROM unnest($1::date[]) AS stay(day)
+     LEFT JOIN bookings ON bookings.status <> 'cancelled'
+       AND bookings.start_date <= stay.day
+       AND COALESCE(bookings.end_date, bookings.start_date) >= stay.day
+     GROUP BY stay.day ORDER BY stay.day`,
+    [dates]
   );
-  return rows[0].dogs;
+  return rows;
 }
 
 // Every date a stay occupies, inclusive of both ends.
 function datesInStay(startDate, endDate) {
-  if (!startDate) return [];
+  if (!startDate || validateDateRange(startDate, endDate)) return [];
   const out = [];
-  const start = Date.parse(`${startDate}T00:00:00Z`);
-  const end = Date.parse(`${(endDate || startDate)}T00:00:00Z`);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return [];
-  // A guard against a pathological range consuming the request.
-  const MAX_NIGHTS = 366;
-  for (let t = start, i = 0; t <= end && i <= MAX_NIGHTS; t += 86400000, i++) {
+  const start = dateTimestamp(startDate);
+  const end = dateTimestamp(endDate || startDate);
+  for (let t = start; t <= end; t += DAY_MS) {
     out.push(new Date(t).toISOString().slice(0, 10));
   }
   return out;
@@ -188,7 +196,7 @@ function datesInStay(startDate, endDate) {
  * The locks are taken in ascending date order, which is the order
  * `datesInStay` produces. A consistent order across all callers is what makes
  * this deadlock-free: two overlapping stays always contend on their earliest
- * shared date first. MAX_NIGHTS bounds how many locks a single request can
+ * shared date first. Date validation bounds how many locks a request can
  * take.
  *
  * Returns { booking } or { conflict: { date, booked, capacity, requested } }.
@@ -204,8 +212,7 @@ async function insertBookingWithCapacity({ dates, dogs, insertSql, insertParams 
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [date]);
       }
 
-      for (const date of ordered) {
-        const booked = await bookedDogsOn(client, date);
+      for (const { date, count: booked } of await bookedDogsByDate(client, ordered)) {
         if (booked + dogs > DAILY_CAPACITY) {
           await client.query('ROLLBACK');
           return {
@@ -238,17 +245,37 @@ function capacityError(conflict) {
 // Reports how many DOG PLACES are taken on the requested date.
 router.get('/availability', async (req, res) => {
   const { date } = req.query;
-  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+  if (!Number.isFinite(dateTimestamp(date))) {
     return res.status(400).json({ error: 'date query param required (YYYY-MM-DD)' });
   }
 
-  const count = await bookedDogsOn({ query }, date);
+  const [{ count }] = await bookedDogsByDate({ query }, [date]);
   res.json({
     date,
     count,
     capacity: DAILY_CAPACITY,
     remaining: Math.max(0, DAILY_CAPACITY - count),
     available: count < DAILY_CAPACITY
+  });
+});
+
+router.get('/availability/range', async (req, res) => {
+  const { start_date: start, end_date: end, dog_count: count = '1' } = req.query;
+  const dogs = Number(count);
+  if (!start || typeof start !== 'string' || (end !== undefined && typeof end !== 'string')) {
+    return res.status(400).json({ error: 'Enter a valid start date and optional end date.' });
+  }
+  const dateError = validateDateRange(start, end);
+  if (dateError) return res.status(400).json({ error: dateError });
+  if (typeof count !== 'string' || !/^\d+$/.test(count) || !Number.isInteger(dogs) || dogs < 1 || dogs > MAX_DOGS_PER_BOOKING) {
+    return res.status(400).json({ error: `Select between 1 and ${MAX_DOGS_PER_BOOKING} dogs.` });
+  }
+
+  const days = await bookedDogsByDate({ query }, datesInStay(start, end));
+  const full = days.find(day => day.count + dogs > DAILY_CAPACITY);
+  res.set('Cache-Control', 'no-store').json({
+    available: !full,
+    conflict: full ? { date: full.date, booked: full.count, requested: dogs, capacity: DAILY_CAPACITY } : null
   });
 });
 
